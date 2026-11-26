@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Streaming Ratings Overlay (Netflix + Crunchyroll)
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.3
 // @description  Show IMDb/RT on Netflix detail modal, IMDb/MAL on Crunchyroll
 // @author       You
 // @match        https://www.netflix.com/*
@@ -18,7 +18,7 @@
   // ---------------------------------------------------------
   // CONFIG
   // ---------------------------------------------------------
-  const OMDB_API_KEY = 'YOUR_OMDB_KEY_HERE';
+  const OMDB_API_KEY = 'YOUR_OMDB_KEY_HERE'; // <-- paste your key here
   const DEBOUNCE_MS = 600;
   const BADGE_ROW_CLASS = 'ratings-overlay-row';
 
@@ -29,9 +29,15 @@
   // resets to SLIDING_TTL_DAYS from "now". Titles you keep revisiting
   // effectively never expire. Titles you never revisit get cleaned up
   // after SLIDING_TTL_DAYS of inactivity.
-  const CACHE_KEY = 'ratings_overlay_cache_v5';
+  //
+  // Empty results (no IMDb/RT/MAL at all) are NEVER stored, and any empty
+  // entry found in storage is deleted on read, so a failed lookup (bad key,
+  // network error, rate limit) is retried next time instead of being stuck.
+  const CACHE_KEY = 'ratings_overlay_cache_v6'; // bumped: drops old bad entries
   const SLIDING_TTL_DAYS = 14;
   const SLIDING_TTL_MS = SLIDING_TTL_DAYS * 24 * 60 * 60 * 1000;
+
+  const hasData = (r) => !!(r && (r.imdb || r.rt || r.mal));
 
   const loadCache = () => {
     try {
@@ -40,17 +46,25 @@
       return {};
     }
   };
-  const saveCache = (c) => localStorage.setItem(CACHE_KEY, JSON.stringify(c));
+
+  const saveCache = (c) => {
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify(c));
+    } catch (e) {
+      console.error('[RatingsOverlay] cache save failed', e);
+    }
+  };
 
   const getCached = (k) => {
     const c = loadCache();
     const e = c[k];
     if (!e) return null;
 
-    if (Date.now() - e.lastAccessed > SLIDING_TTL_MS) {
+    // Drop expired OR empty entries (self-heals anything bad already stored)
+    if (!hasData(e.data) || Date.now() - e.lastAccessed > SLIDING_TTL_MS) {
       delete c[k];
       saveCache(c);
-      console.log('[RatingsOverlay] Cache expired (inactive 14d+):', k);
+      console.log('[RatingsOverlay] Cache entry dropped (empty or inactive 14d+):', k);
       return null;
     }
 
@@ -61,27 +75,31 @@
     return e.data;
   };
 
+  // Guard lives here so no call site can accidentally cache an empty result
   const setCached = (k, data) => {
+    if (!hasData(data)) {
+      console.log('[RatingsOverlay] Not caching empty result for', k);
+      return;
+    }
     const c = loadCache();
     c[k] = { ts: Date.now(), lastAccessed: Date.now(), hits: 1, data };
     saveCache(c);
   };
 
-  // Periodic sweep: remove any entries idle for longer than SLIDING_TTL_MS.
-  // Runs once per script load - cheap, and keeps localStorage from growing
-  // unbounded with one-off titles you never revisit.
+  // Sweep once per script load: remove idle and empty entries so
+  // localStorage doesn't grow unbounded with one-off titles.
   const cleanupCache = () => {
     const c = loadCache();
     let removed = 0;
     for (const k of Object.keys(c)) {
-      if (Date.now() - c[k].lastAccessed > SLIDING_TTL_MS) {
+      if (!hasData(c[k].data) || Date.now() - c[k].lastAccessed > SLIDING_TTL_MS) {
         delete c[k];
         removed++;
       }
     }
     if (removed > 0) {
       saveCache(c);
-      console.log(`[RatingsOverlay] Cache cleanup: removed ${removed} stale entr${removed === 1 ? 'y' : 'ies'}`);
+      console.log(`[RatingsOverlay] Cache cleanup: removed ${removed} entr${removed === 1 ? 'y' : 'ies'}`);
     }
   };
   cleanupCache();
@@ -111,21 +129,19 @@
       });
     });
 
-  // OMDb: gives IMDb + Rotten Tomatoes (RT is sparse/legacy in OMDb - many
-  // newer titles and most TV series simply have no RT entry there).
-  async function fetchOMDb(title, type) {
-    const directUrl = `https://www.omdbapi.com/?t=${encodeURIComponent(title)}${
-      type ? `&type=${type}` : ''
-    }&apikey=${OMDB_API_KEY}`;
-    console.log('[RatingsOverlay] OMDb direct fetch:', title);
+  // OMDb, single attempt for one type (or no type filter when type is null).
+  // Gives IMDb + Rotten Tomatoes (RT is sparse/legacy in OMDb - many newer
+  // titles and most TV series simply have no RT entry there).
+  async function fetchOMDbOnce(title, type) {
+    const typeParam = type ? `&type=${type}` : '';
+    const directUrl = `https://www.omdbapi.com/?t=${encodeURIComponent(title)}${typeParam}&apikey=${OMDB_API_KEY}`;
+    console.log('[RatingsOverlay] OMDb direct fetch:', title, type || 'any');
     let data = await gmGet(directUrl);
 
     if (!data || data.Response === 'False') {
       console.log('[RatingsOverlay] OMDb direct miss, trying search fallback:', title, data);
       // Fallback: use the search endpoint and take the closest match
-      const searchUrl = `https://www.omdbapi.com/?s=${encodeURIComponent(title)}${
-        type ? `&type=${type}` : ''
-      }&apikey=${OMDB_API_KEY}`;
+      const searchUrl = `https://www.omdbapi.com/?s=${encodeURIComponent(title)}${typeParam}&apikey=${OMDB_API_KEY}`;
       const searchData = await gmGet(searchUrl);
       const firstMatch = searchData?.Search?.[0];
 
@@ -137,7 +153,7 @@
     }
 
     if (!data || data.Response === 'False') {
-      console.log('[RatingsOverlay] OMDb: no entry found for', title, data);
+      console.log('[RatingsOverlay] OMDb: no entry found for', title, type || 'any', data);
       return null;
     }
 
@@ -151,6 +167,19 @@
     }
 
     return { imdb, rt, title: data.Title };
+  }
+
+  // OMDb with an ordered list of types to try, e.g. ['series', 'movie'].
+  // The first type that returns a usable rating wins. null = no type filter.
+  async function fetchOMDb(title, types = [null]) {
+    for (const type of types) {
+      const r = await fetchOMDbOnce(title, type);
+      if (r && (r.imdb || r.rt)) {
+        console.log('[RatingsOverlay] OMDb resolved', title, 'as', type || 'any');
+        return { ...r, type };
+      }
+    }
+    return null;
   }
 
   // Jikan (MyAnimeList) - no key needed
@@ -246,6 +275,19 @@
     return null;
   }
 
+  // Best-effort guess of 'series' vs 'movie' from the modal contents.
+  // Netflix class names change often, so this is only used to decide which
+  // OMDb type to try FIRST; the other type is always tried as a fallback.
+  function detectNetflixType(scope) {
+    const hasEpisodeUI = scope.querySelector(
+      '[data-uia*="episode"], [data-uia*="season"], [class*="episodeSelector"], [class*="episode-selector"]'
+    );
+    if (hasEpisodeUI) return 'series';
+    const text = scope.innerText || '';
+    if (/\b\d+\s+Seasons?\b|\bLimited Series\b|\bEpisodes\b|\bS\d+:E\d+\b/i.test(text)) return 'series';
+    return 'movie';
+  }
+
   // Insert the pill row right below the Play / Resume action row
   function findNetflixInsertTarget(scope) {
     const selectors = [
@@ -266,35 +308,44 @@
 
   async function processNetflix() {
     const scope = getDetailModalScope();
-    if (!scope) return; // no detail modal open, do nothing
+    if (!scope) {
+      nfLastTitle = ''; // modal closed: allow the same title to be processed again
+      return;
+    }
 
     const title = findNetflixTitle(scope);
-    if (!title || title === nfLastTitle) return;
-    nfLastTitle = title;
+    if (!title) return;
+
+    // Already handled this title and its badge row is still on screen
+    if (title === nfLastTitle && scope.querySelector(`.${BADGE_ROW_CLASS}`)) return;
 
     const target = findNetflixInsertTarget(scope);
     if (!target) {
       console.log('[RatingsOverlay] Netflix: insert target not found yet');
-      return;
+      return; // don't mark title as done; retry on next mutation
     }
+    nfLastTitle = title;
 
     document.querySelectorAll(`.${BADGE_ROW_CLASS}`).forEach((el) => el.remove());
-
-    const cacheKey = `nf:${title.toLowerCase()}`;
-    let cached = getCached(cacheKey);
 
     const loadingRow = makePillRow([]);
     loadingRow.firstChild.textContent = 'Loading ratings…';
     target.insertAdjacentElement('afterend', loadingRow);
 
-    let result = cached;
+    const cacheKey = `nf:${title.toLowerCase()}`;
+    let result = getCached(cacheKey);
+
     if (!result) {
-      const omdb = await fetchOMDb(title);
+      const guess = detectNetflixType(scope);
+      const types = guess === 'series' ? ['series', 'movie'] : ['movie', 'series'];
+      console.log('[RatingsOverlay] Netflix type guess for', title, '->', guess);
+      const omdb = await fetchOMDb(title, types);
       result = { imdb: omdb?.imdb, rt: omdb?.rt };
-      setCached(cacheKey, result);
+      setCached(cacheKey, result); // no-op if empty
     }
 
-    if (nfLastTitle === title) {
+    // Only update if the user is still on the same title and our row is still in the DOM
+    if (nfLastTitle === title && loadingRow.isConnected) {
       loadingRow.replaceWith(makePillRow(buildPills(result)));
     }
   }
@@ -353,12 +404,11 @@
     container.appendChild(loadingRow);
 
     const cacheKey = `cr:${title.toLowerCase()}`;
-    let cached = getCached(cacheKey);
+    let result = getCached(cacheKey);
 
-    let result = cached;
     if (!result) {
       const [omdb, mal] = await Promise.all([
-        fetchOMDb(title, 'series'),
+        fetchOMDb(title, ['series', 'movie']),
         fetchMAL(title),
       ]);
       result = {
@@ -366,10 +416,10 @@
         rt: omdb?.rt,
         mal: mal?.score,
       };
-      setCached(cacheKey, result);
+      setCached(cacheKey, result); // no-op if empty
     }
 
-    if (crLastTitle === title) {
+    if (crLastTitle === title && loadingRow.isConnected) {
       loadingRow.replaceWith(makePillRow(buildPills(result)));
     }
   }
