@@ -1,0 +1,139 @@
+// ==UserScript==
+// @name         Netflix + Crunchyroll + YouTube - Ends At
+// @namespace    netflix-ends-at
+// @version      1.2
+// @description  Shows the clock time when the current title will finish
+// @match        https://www.netflix.com/*
+// @match        https://www.crunchyroll.com/*
+// @match        https://static.crunchyroll.com/*
+// @match        https://www.youtube.com/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const POSITION = 'volume'; // 'volume' or 'subtitles'
+  const ID = 'tm-ends-at';
+
+  const SELECTORS = {
+    volume: '[data-uia^="control-volume"]',
+    subtitles: '[data-uia="control-audio-subtitle"]',
+  };
+
+  function getVideo() {
+    return [...document.querySelectorAll('video')].find(
+      (v) => v.offsetWidth > 0 && Number.isFinite(v.duration) && v.duration > 0
+    );
+  }
+
+  function endTimeText(video) {
+    // Remaining real-world time, adjusted for playback speed
+    const secondsLeft = (video.duration - video.currentTime) / (video.playbackRate || 1);
+    const end = new Date(Date.now() + secondsLeft * 1000);
+    return 'Ends at ' + end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  }
+
+  function createLabel() {
+    const label = document.createElement('div');
+    label.id = ID;
+    label.style.cssText = [
+      'color:#fff',
+      'font-size:16px',
+      'font-weight:500',
+      'white-space:nowrap',
+      'align-self:center',
+      'margin:0 16px',
+      'pointer-events:none',
+    ].join(';');
+    return label;
+  }
+
+  const isNetflix = location.hostname.endsWith('netflix.com');
+
+  // Crunchyroll: find the "0:01 / 23:49" timer by its text, not by class names
+  const TIMER = /^\s*(\d+:)?\d{1,2}:\d{2}\s*\/\s*(\d+:)?\d{1,2}:\d{2}\s*$/;
+
+  function findTimer() {
+    const matches = [...document.querySelectorAll('div, span')].filter(
+      (el) => el.offsetWidth > 0 && TIMER.test(el.textContent)
+    );
+    // keep the innermost match
+    return matches.find((el) => !matches.some((o) => o !== el && el.contains(o)));
+  }
+
+  function updateCrunchyroll() {
+    const video = getVideo();
+    if (!video) return;
+
+    let label = document.getElementById(ID);
+    if (!label || !label.offsetWidth) {
+      const timer = findTimer();
+      if (!timer) return;
+      label?.remove();
+      label = createLabel();
+      timer.after(label);
+    }
+
+    const text = endTimeText(video);
+    if (label.textContent !== text) label.textContent = text;
+  }
+
+  const isYouTube = location.hostname === 'www.youtube.com';
+
+  function updateYouTube() {
+    const player = document.querySelector('#movie_player');
+    const video = player?.querySelector('video');
+    const time = player?.querySelector('.ytp-time-display');
+    if (!video || !time) return;
+
+    let label = document.getElementById(ID);
+
+    // No end time for ads or live streams
+    if (player.classList.contains('ad-showing') || time.classList.contains('ytp-live') ||
+        !Number.isFinite(video.duration) || !video.duration) {
+      label?.remove();
+      return;
+    }
+
+    // Beside the chapter title if there is one, otherwise beside the time
+    const chapter = player.querySelector('.ytp-chapter-container');
+    const anchor = chapter && chapter.offsetWidth > 0 ? chapter : time;
+
+    if (!label) {
+      label = createLabel();
+      label.style.margin = '0 8px';
+      label.style.fontSize = '14px';
+    }
+    if (anchor.nextElementSibling !== label) anchor.after(label);
+
+    const text = endTimeText(video);
+    if (label.textContent !== text) label.textContent = text;
+  }
+
+  function update() {
+    if (!location.pathname.startsWith('/watch')) return;
+
+    const video = getVideo();
+    const button = document.querySelector(SELECTORS[POSITION]);
+    if (!video || !button) return; // controls are hidden right now
+
+    let label = document.getElementById(ID);
+    if (!label) {
+      // Climb past single-child wrappers to reach the control bar row
+      let node = button;
+      while (node.parentElement && node.parentElement.children.length === 1) {
+        node = node.parentElement;
+      }
+      label = createLabel();
+      if (POSITION === 'volume') node.after(label);
+      else node.before(label);
+    }
+
+    const text = endTimeText(video);
+    if (label.textContent !== text) label.textContent = text;
+  }
+
+  // The players rebuild the controls each time they appear, so keep checking
+  setInterval(isYouTube ? updateYouTube : isNetflix ? update : updateCrunchyroll, 250);
+})();
