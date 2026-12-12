@@ -1,12 +1,17 @@
 // ==UserScript==
-// @name         Netflix + Crunchyroll + YouTube - Ends At
+// @name         Ends At (Netflix, Crunchyroll, YouTube, JioHotstar, Prime Video)
 // @namespace    netflix-ends-at
-// @version      1.2
+// @version      1.3
 // @description  Shows the clock time when the current title will finish
 // @match        https://www.netflix.com/*
 // @match        https://www.crunchyroll.com/*
 // @match        https://static.crunchyroll.com/*
 // @match        https://www.youtube.com/*
+// @match        https://www.hotstar.com/*
+// @match        https://www.primevideo.com/*
+// @match        https://*.primevideo.com/*
+// @match        https://www.amazon.in/gp/video/*
+// @match        https://www.amazon.com/gp/video/*
 // @grant        none
 // ==/UserScript==
 
@@ -22,9 +27,9 @@
   };
 
   function getVideo() {
-    return [...document.querySelectorAll('video')].find(
-      (v) => v.offsetWidth > 0 && Number.isFinite(v.duration) && v.duration > 0
-    );
+    return [...document.querySelectorAll('video')]
+      .filter((v) => v.offsetWidth > 0 && Number.isFinite(v.duration) && v.duration > 0)
+      .sort((a, b) => b.offsetWidth * b.offsetHeight - a.offsetWidth * a.offsetHeight)[0];
   }
 
   function endTimeText(video) {
@@ -111,6 +116,91 @@
     if (label.textContent !== text) label.textContent = text;
   }
 
+  // JioHotstar / Prime Video: the label floats over the player but is
+  // positioned next to a control found on the page (no DOM insertion, so the
+  // site's own layout is never touched). Shows on mouse move or while paused.
+  let lastMove = 0;
+  document.addEventListener('mousemove', () => (lastMove = Date.now()), true);
+
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const area = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width * r.height;
+  };
+
+  // JioHotstar: the speaker / volume button
+  function findVolume() {
+    const selectors = [
+      '[aria-label*="volume" i]',
+      '[aria-label*="mute" i]',
+      '[data-testid*="volume" i]',
+      '[class*="volume" i]',
+    ];
+    for (const sel of selectors) {
+      const found = [...document.querySelectorAll(sel)].filter(isVisible).sort((x, y) => area(x) - area(y));
+      if (found.length) return found[0];
+    }
+    return null;
+  }
+
+  // Prime Video: the "Episodes" pill
+  function findEpisodesPill() {
+    const textEl = [...document.querySelectorAll('span, div, button')].find(
+      (el) => el.children.length === 0 && el.textContent.trim() === 'Episodes' && isVisible(el)
+    );
+    if (!textEl) return null;
+    let pill = textEl;
+    for (let n = textEl.parentElement, i = 0; n && i < 5; n = n.parentElement, i++) {
+      const r = n.getBoundingClientRect();
+      if (r.width > 260 || r.height > 80) break;
+      pill = n;
+    }
+    return pill;
+  }
+
+  function updateFloating() {
+    const video = getVideo();
+    let label = document.getElementById(ID);
+    if (!video) {
+      label?.remove();
+      return;
+    }
+    if (!label) {
+      label = createLabel();
+      label.style.position = 'fixed';
+      label.style.zIndex = '2147483647';
+      label.style.margin = '0';
+      label.style.transition = 'opacity .3s';
+    }
+    // Stay visible in fullscreen too
+    const parent = document.fullscreenElement || document.body;
+    if (label.parentElement !== parent && parent !== video) parent.appendChild(label);
+
+    const text = endTimeText(video);
+    if (label.textContent !== text) label.textContent = text;
+
+    const anchor = location.hostname.endsWith('hotstar.com') ? findVolume() : findEpisodesPill();
+    const lh = label.offsetHeight || 24;
+    if (anchor) {
+      const r = anchor.getBoundingClientRect();
+      label.style.left = r.right + 12 + 'px';
+      label.style.top = r.top + (r.height - lh) / 2 + 'px';
+      label.style.background = 'none';
+      label.style.padding = '0';
+    } else {
+      // Fallback: bottom-left corner of the video
+      const r = video.getBoundingClientRect();
+      label.style.left = r.left + 24 + 'px';
+      label.style.top = r.bottom - 110 + 'px';
+      label.style.background = 'rgba(0,0,0,0.55)';
+      label.style.padding = '4px 10px';
+    }
+    label.style.opacity = video.paused || Date.now() - lastMove < 3000 ? '1' : '0';
+  }
+
   function update() {
     if (!location.pathname.startsWith('/watch')) return;
 
@@ -135,5 +225,10 @@
   }
 
   // The players rebuild the controls each time they appear, so keep checking
-  setInterval(isYouTube ? updateYouTube : isNetflix ? update : updateCrunchyroll, 250);
+  const isCrunchyroll = location.hostname.endsWith('crunchyroll.com');
+  const tick = isYouTube ? updateYouTube
+    : isNetflix ? update
+    : isCrunchyroll ? updateCrunchyroll
+    : updateFloating;
+  setInterval(tick, 250);
 })();
